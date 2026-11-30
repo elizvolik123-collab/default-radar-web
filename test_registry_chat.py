@@ -1,10 +1,18 @@
 import json
+import re
+import sqlite3
 import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+
+
+OFZ_REQUEST = "Хочу купить ОФЗ, не знаю какие, помоги"
+OFZ_FOLLOWUP = "не знаю, предложи ты"
+ISIN = re.compile(r"\bRU[A-Z0-9]{9}\d\b")
 
 
 class RegisterDialogueTest(unittest.TestCase):
@@ -24,9 +32,9 @@ class RegisterDialogueTest(unittest.TestCase):
         self.view = {"date": "2026-11-24", "mode": "live", "engine": "archive",
                      "id": "RU000A0JXQ44", "section": "detail"}
 
-    def ask(self, question):
+    def ask(self, question, **view):
         return json.loads(self.registry.registry_chat_request(json.dumps({
-            "url": "/api/chat", "body": {**self.view, "question": question}
+            "url": "/api/chat", "body": {**self.view, **view, "question": question}
         })))
 
     def test_explicit_all_and_continuation_use_the_same_dated_rows(self):
@@ -76,6 +84,88 @@ class RegisterDialogueTest(unittest.TestCase):
         for question in ("По этой бумаге уже выплатили купон?", "Есть риск дефолта у РЖД?"):
             with self.subTest(question=question):
                 self.assertNotEqual(self.ask(question)["mode"], "Реестр Московской биржи")
+
+    def test_ofz_followup_returns_distinct_current_issues_with_sources(self):
+        from analytics import search
+
+        for issue_context in ("", "RU000A0JXN05"):
+            with self.subTest(issue_context=issue_context):
+                first = self.ask(OFZ_REQUEST, id=issue_context, specific="1" if issue_context else "")
+                self.assertRegex(first["text"], r"(?i)когда|срок|понадоб")
+                self.assertFalse(ISIN.search(first["text"]))
+
+                answer = self.ask(OFZ_FOLLOWUP, id=issue_context, specific="1" if issue_context else "",
+                                  history=[OFZ_REQUEST])
+                text = answer["text"]
+                isins = list(dict.fromkeys(ISIN.findall(text)))
+                self.assertTrue(2 <= len(isins) <= 3, text)
+                self.assertEqual(answer["asof"][:10], "2026-11-24")
+                self.assertNotIn(issue_context, isins)
+                self.assertNotEqual(answer["mode"], "Реестр Московской биржи")
+                self.assertRegex(text, r"(?i)погаш|срок|ставк|дюрац")
+                self.assertNotRegex(text, r"(?i)(?:когда|како[йм]|на\s+сколько)[^.!?\n]*(?:понадоб|срок)[^.!?\n]*\?")
+                self.assertFalse(text.rstrip().endswith("?"), text)
+
+                maturities = set()
+                with closing(self.registry.connect()) as db:
+                    for isin in isins:
+                        issues = search(db, answer["asof"], query=isin, limit=1)["items"]
+                        self.assertTrue(issues, isin)
+                        issue = issues[0]
+                        self.assertEqual(issue["isin"], isin)
+                        self.assertRegex(issue["name"], r"ОФЗ")
+                        self.assertEqual(issue["status"], "В обращении")
+                        maturity, source = db.execute(
+                            "SELECT maturity, source FROM bonds WHERE id=?", (issue["id"],)
+                        ).fetchone()
+                        self.assertTrue(maturity and maturity > "2026-11-24", (isin, maturity))
+                        maturities.add(maturity)
+                        citations = [ref for ref in answer["refs"] if ref["url"] == source]
+                        self.assertTrue(citations, isin)
+                        self.assertRegex(source, r"^https?://")
+                self.assertGreaterEqual(len(maturities), 2)
+
+    def test_ofz_catalog_refresh_keeps_the_older_asof_and_later_delisting(self):
+        from ofz_catalog import remember_catalog, compare_ofz
+
+        with closing(sqlite3.connect(":memory:")) as db, closing(self.registry.connect()) as original:
+            original.backup(db)
+            db.row_factory = sqlite3.Row
+            remember_catalog(db)
+            before = "2026-11-24T23:59:59"
+            original_reply = compare_ofz(db, before, {})
+            selected = original_reply["related"][0]["id"]
+            db.execute("UPDATE bonds SET seen='2026-11-30T12:00:00', traded=0 WHERE id=?", (selected,))
+            remember_catalog(db)
+            self.assertEqual(compare_ofz(db, before, {})["related"], original_reply["related"])
+            self.assertNotIn(selected, {r["id"] for r in compare_ofz(db, "2026-11-30T23:59:59", {})["related"]})
+
+    def test_ofz_followup_requires_a_previous_ofz_request(self):
+        coupon_question = "Когда ближайший купон у РЖД?"
+        for history in ([], [coupon_question], [OFZ_REQUEST, coupon_question]):
+            with self.subTest(history=history):
+                answer = self.ask(OFZ_FOLLOWUP, id="", history=history)
+                self.assertFalse(any("ОФЗ" in ref["label"] for ref in answer["refs"]))
+                isins = set(ISIN.findall(answer["text"]))
+                with closing(self.registry.connect()) as db:
+                    for isin in isins:
+                        matching_ofz = db.execute(
+                            "SELECT 1 FROM bonds WHERE isin=? AND name LIKE 'ОФЗ%'", (isin,)
+                        ).fetchone()
+                        self.assertIsNone(matching_ofz, answer["text"])
+
+    def test_ofz_followup_reports_when_catalog_has_no_eligible_issues(self):
+        from analytics import search
+
+        date = "2026-11-23"
+        answer = self.ask(OFZ_FOLLOWUP, id="", date=date, history=[OFZ_REQUEST])
+        self.assertEqual(answer["asof"][:10], date)
+        with closing(self.registry.connect()) as db:
+            self.assertFalse(search(db, answer["asof"], query="ОФЗ")["items"])
+        self.assertRegex(answer["text"], r"(?i)(?:нет |не нашл|не найден|не удалось|недостаточно|отсутству)")
+        self.assertFalse(ISIN.search(answer["text"]))
+        self.assertFalse(answer["refs"])
+        self.assertFalse(answer["text"].rstrip().endswith("?"), answer["text"])
 
 
 if __name__ == "__main__":

@@ -242,11 +242,19 @@ def registry_chat_request(raw):
     from browser_api import dispatch
     from dialogue import archive_plan, live_answer, typed_plan
     from market_api import context
+    import dialogue
 
     req = json.loads(raw)
     body = req["body"]
     question = body["question"].strip()[:2000]
     with closing(connect()) as db:
+        history = body.get("history") or []
+        pick_step = getattr(dialogue, "ofz_pick_step", None)
+        if pick_step and not body.get("choice_id") and pick_step(question, history[-1] if history else ""):
+            previous = [{"role": "user", "content": text} for text in history[-4:]]
+            reply = live_answer(db, context(body), question, previous, saved_plan=([], []),
+                                mode_label="Поиск по опубликованным данным")
+            return json.dumps(reply, ensure_ascii=False, allow_nan=False)
         filters = _registry_scope(db, body, question)
         if filters is None:
             return dispatch(raw)
