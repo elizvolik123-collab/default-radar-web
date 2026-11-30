@@ -30,8 +30,6 @@
       }catch{/* Show the Live connection error below. */}
       throw Error('Нет ответа от сервера помощника. Повторите вопрос позже.');
     }
-    if(body && url==='/api/chat' && body.mode!=='demo' && body.engine!=='archive' && !groq)
-      throw Error('Для Live не настроен сервер помощника.');
     const id = ++nextId;
     return new Promise((resolve, reject) => {
       pending.set(id, {resolve, reject});

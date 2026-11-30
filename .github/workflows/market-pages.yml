@@ -16,6 +16,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v6
+      - name: Check chat routing
+        run: node --test registry-chat.test.cjs
       - name: Install CBR archive reader
         if: github.event_name != 'push'
         run: sudo apt-get update -qq && sudo apt-get install -y libarchive-tools
