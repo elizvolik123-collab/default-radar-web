@@ -436,32 +436,37 @@ document.addEventListener('input',e=>{
   },180);
 });
 function registryListRequest(question, previous) {
-  let q=question.toLowerCase().replace(/ё/g,'е').replace(/[.,!?;:«»]/g,' ').replace(/\s+/g,' ').trim();
-  q=q.replace(/^(?:пожалуйста |можешь |можно )+/,'').replace(/ (?:пожалуйста|спасибо)$/,'').trim();
+  // Fast path for unambiguous requests. Free-form questions continue to the chat planner.
+  let q=question.toLowerCase().replace(/ё/g,'е').replace(/[.,!?;:«»]/g,' ')
+    .replace(/(?:^|\s)(?:пожалуйста|спасибо)(?=\s|$)/g,' ').replace(/\s+/g,' ').trim();
+  q=q.replace(/^(?:(?:можешь|можно|а|тогда) )+/,'');
   q=q.replace(/ (?:из реестра|по реестру)(?: мосбиржи)?(?= |$)/,'').replace(/ по всему рынку$/,'');
   const period=q.match(/ за (?:последн(?:ий|юю|ие) )?(неделю|месяц|год|\d{1,3} (?:дней|дня|день))$/);
   const days=period?({неделю:7,месяц:30,год:365}[period[1]]??parseInt(period[1],10)):0;
   if(period)q=q.slice(0,period.index);
-  q=q.replace(/^(?:хочу|давай|выпиши|напиши|приведи|дай|выдай|выведи|покажи|перечисли|назови|составь|найди)(?: мне)? (?:пожалуйста )?/,'');
-  const more=q.match(/^(?:еще|больше|следующие|следующих)(?: \d+)?(?: (.+))?$/);
+  q=q.replace(/^(?:хочу|давай|выпиши|напиши|приведи|дай|выдай|выведи|покажи|покажите|показать|перечисли|перечислить|назови|составь|найди|пришли|скинь)(?: мне)? /,'');
+  const all=/(?:^| )(?:все|всех|весь|всю|полный|полную|целиком|полностью|остальные|оставшиеся)(?: |$)/.test(q);
+  q=q.replace(/(?:^| )(?:все|всех|весь|всю|полный|полную|целиком|полностью)(?= |$)/g,' ').replace(/\s+/g,' ').trim();
+  const more=q.match(/^(?:еще|больше|следующие|следующих|остальные|оставшиеся)(?: \d+)?(?: (.+))?$/);
   const page=previous?.registryPage;
   if(more)q=more[1]||'';
   const sameList=more && /^(?:|облигации|облигаций|выпуски|выпусков|бумаги|бумаг)$/.test(q);
-  if(sameList || /^(?:дальше|продолжи(?:ть)?|продолжай)(?: список)?$|^следующая страница$|^следующую (?:страницу|десятку)$/.test(q)){
+  if(sameList || (all && /^(?:|список|перечень)$/.test(q)) || /^(?:далее|дальше|продолжи(?:ть)?|продолжай)(?: список)?$|^следующая страница$|^следующую (?:страницу|десятку)$/.test(q)){
     if(!page)return null;
-    return period && days!==page.days?{...page,days,offset:0}:page;
+    return {...page,...(period && days!==page.days?{days,offset:0}:{}),...(all?{all:true,...(!more?{offset:0}:{})}:{})};
   }
-  q=q.replace(/^(?:(?:весь |полный )?(?:список|перечень|подборку) |все )/,'');
+  q=q.replace(/^(?:список|перечень|подборку) /,'');
+  const issuePhrase=q.replace(/(?:^| )(?:облигации|облигаций|бумаги|бумаг|выпуски|выпусков|бонды|бондов)(?= |$)/g,' выпуски').trim();
   // Match whole market questions so a named issuer, negation, or hypothetical risk goes to the normal planner.
-  const issues=/^(?:(?:какие|каких) )?(?:(?:технически )?дефолтн(?:ые|ых) (?:облигаци[ий]|выпуск(?:и|ов)|бумаги?|бонд(?:ы|ов))|(?:облигаци[ий]|выпуск(?:и|ов)|бумаги?) (?:находятся |сейчас )?(?:в (?:техническом )?дефолте|с (?:техническим )?дефолтом))$/.test(q);
+  const issues=/^(?:(?:какие|каких) )?(?:(?:технически )?дефолтн(?:ые|ых) выпуски|выпуски (?:сейчас )?(?:находятся )?(?:в (?:техническом )?дефолте|с (?:техническим )?дефолтом))$/.test(issuePhrase);
   const defaults=/^(?:у кого|у каких (?:эмитентов|выпусков)) (?:был |есть )?(?:технический )?дефолт$|^(?:техническ(?:ие|их) )?дефолт(?:ы|ов)(?: по облигациям)?$/.test(q);
   const missedCoupon=/^(?:кто (?:не выплатил|не заплатил|пропустил|просрочил) купон(?:ы)?|у кого просрочен купон)$/.test(q);
   const overdue=/^у каких (?:выпусков|эмитентов) (?:была |есть )?просрочка$/.test(q);
   if(!issues && !defaults && !missedCoupon && !overdue)return null;
   const status=missedCoupon||overdue?'Все':q.includes('технич')?'Технический дефолт':'Дефолт';
   const kind=missedCoupon?'Купон':'';
-  if(more && page && page.status===status && page.kind===kind && (!period || days===page.days))return page;
-  return {status,kind,days,offset:0};
+  if(more && page && page.status===status && page.kind===kind && (!period || days===page.days))return {...page,...(all?{all:true}:{})};
+  return {status,kind,days,offset:0,...(all?{all:true}:{})};
 }
 async function ask(q,choiceId='',selection={}){
   if(loadingChat||!q.trim())return;
@@ -475,7 +480,7 @@ async function ask(q,choiceId='',selection={}){
   try{
     const reply=registry
       ? await api('/api/registry-defaults',{date:view.date,time:view.time,...registry})
-      : await api('/api/chat',{...view,...selection,engine:$('chatEngine').value,question:q,choice_id:choiceId,history:list.slice(0,-1).filter(m=>m.user).slice(-4).map(m=>m.user)});
+      : await api('/api/chat',{...view,...selection,engine:$('chatEngine').value,question:q,choice_id:choiceId,registryPage:list.at(-2)?.registryPage,history:list.slice(0,-1).filter(m=>m.user).slice(-4).map(m=>m.user)});
     list.push({...reply,view});agentStage('Ответ сформирован');
     if(state.tab==='chat'&&chatKey()===key&&reply.id&&reply.id!==state.id&&!reply.choices.length){
       state={...state,id:reply.id,specific:'1',point:'',event:'',week:'',board:''};

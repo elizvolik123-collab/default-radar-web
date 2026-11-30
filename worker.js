@@ -20,19 +20,27 @@ async function loadRegistry(runtime) {
   const response = await fetch('registry_chat.py');
   if (!response.ok) throw Error('Реестр недоступен.');
   runtime.FS.writeFile('/radar/registry_chat.py', await response.text());
-  return runtime.runPython('from registry_chat import registry_request\nregistry_request');
+  return {
+    lookup:runtime.runPython('from registry_chat import registry_request\nregistry_request'),
+    chat:runtime.runPython('from registry_chat import registry_chat_request\nregistry_chat_request'),
+  };
 }
 self.onmessage = async ({data}) => {
   try {
     const {runtime,dispatch} = await ready;
-    if(data.url==='/api/registry-defaults'){
+    let handle=dispatch, payload=data;
+    if(data.url==='/api/registry-defaults' || data.url==='/api/chat'){
       registryModule ??= loadRegistry(runtime).catch(error=>{registryModule=undefined;throw error;});
-      const lookup=await registryModule;
-      self.postMessage({id:data.id,result:JSON.parse(lookup(JSON.stringify(data.body)))});
-      return;
+      if(data.url==='/api/registry-defaults'){
+        ({lookup:handle}=await registryModule);
+        payload=data.body;
+      }else{
+        self.postMessage({id:data.id,stage:'Анализ документов и показателей'});
+        const registry=await registryModule.catch(()=>null);
+        if(registry)handle=registry.chat;
+      }
     }
-    if(data.url==="/api/chat")self.postMessage({id:data.id,stage:"Анализ документов и показателей"});
-    const result = JSON.parse(dispatch(JSON.stringify(data)));
+    const result = JSON.parse(handle(JSON.stringify(payload)));
     self.postMessage({id: data.id, result});
   } catch (error) {
     console.error(error);
