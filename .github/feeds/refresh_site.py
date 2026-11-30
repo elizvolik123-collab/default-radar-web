@@ -31,6 +31,8 @@ def merge_previous(path, previous,names):
 
 def run():
     site=Path.cwd()
+    sys.path.insert(0,str(site))
+    from ofz_catalog import remember_catalog
     tools=Path(__file__).resolve().parent
     stage=site/"_site"
     stage.mkdir(exist_ok=True)
@@ -45,13 +47,17 @@ def run():
             for name in members:
                 if Path(name).is_absolute() or ".." in Path(name).parts:raise ValueError("Unexpected archive path")
                 source.extract(name,work)
+        shutil.copy2(site/"ofz_catalog.py",work/"ofz_catalog.py")
+        # Preserve the seed observation before the daily merge advances bonds.seen.
+        with closing(sqlite3.connect(work/"data/radar.sqlite3")) as db:
+            remember_catalog(db)
         for name in ("collect_market.py","collect_fns_totals.py","collect_bank_reports.py","collect_payments.py","market_disclosures.py","disclosure_feed.py","statement_reader.py","sync.py","export_feed.py"):
             shutil.copy2(tools/name,work/name)
         shutil.copy2(tools/"moex-root.pem",work/"data/moex-root.pem")
         # Code-only releases must preserve observations acquired between deployments.
         tables={
             "market":("fns_releases","fns_totals","cbr_identity","terms","series","index_candles","reports","report_editions","headlines","daily","sessions","session_downloads","curve","corporate_yields","filings","filing_numbers","issue_type","bond_yields","issuer_sector","disclosure_cursor"),
-            "radar":("issuers","bonds","boards","plans","moex_defaults","registry_checks"),
+            "radar":("issuers","bonds","boards","plans","moex_defaults","registry_checks","ofz_catalog_history"),
             "payment_history":("evidence","announced","payment_journal","journal_days","prices","instruments"),
         }
         with tempfile.TemporaryFile() as temp:
@@ -63,6 +69,8 @@ def run():
                     entry=f"data/{db_name}.sqlite3"
                     previous.write_bytes(source.read(entry))
                     merge_previous(work/entry,previous,names)
+        with closing(sqlite3.connect(work/"data/radar.sqlite3")) as db:
+            remember_catalog(db)
         if "--refresh" in sys.argv:
             catalog=subprocess.run([sys.executable,"-u","sync.py","catalog"],cwd=work)
             if catalog.returncode:
@@ -92,6 +100,9 @@ def run():
         # The ingestion error queue is operational metadata, not public market data.
         with closing(sqlite3.connect(work/"data/payment_history.sqlite3")) as history:
             history.execute("DROP TABLE IF EXISTS downloads");history.commit()
+        if "--refresh" in sys.argv:
+            with closing(sqlite3.connect(work/"data/radar.sqlite3")) as db:
+                remember_catalog(db)
         with zipfile.ZipFile(stage/"market.zip","w",zipfile.ZIP_DEFLATED) as dest:
             for name in members:dest.write(work/name,name)
         subprocess.run([sys.executable,"-c","from export_feed import export; import sys; export(sys.argv[1])",str(stage)],cwd=work,check=True)
