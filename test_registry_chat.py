@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 OFZ_REQUEST = "Хочу купить ОФЗ, не знаю какие, помоги"
 OFZ_FOLLOWUP = "не знаю, предложи ты"
+CORPORATE_SWITCH = "не хочу ОФЗ, предложи корпоративные облигации"
 ISIN = re.compile(r"\bRU[A-Z0-9]{9}\d\b")
 
 
@@ -128,6 +129,88 @@ class RegisterDialogueTest(unittest.TestCase):
         changed = self.ask("а если у меня 7,5k", purchasePage=opening["purchasePage"])
         self.assertEqual(changed["purchasePage"]["budget"], 7500)
         self.assertRegex(changed["text"], r"7[\s\u202f]*500")
+
+    def test_switch_from_ofz_to_other_companies_in_the_selected_card(self):
+        from credit_data import open_data
+
+        opening = self.ask("что мне купить")
+        priced = self.ask("у меня 10к", purchasePage=opening["purchasePage"])
+        page = dict(priced["purchasePage"])
+        page.pop("asset", None)  # Previous releases used this same state without a category.
+        used_ids, issuers = set(page["shown"]), set()
+        history = ["что мне купить", "у меня 10к"]
+        with closing(self.registry.connect()) as db, closing(open_data()) as market:
+            card_issuer = db.execute("SELECT issuer FROM bonds WHERE id=?", (self.view["id"],)).fetchone()[0]
+            for question in (CORPORATE_SWITCH, "покажи ещё"):
+                result = self.ask(question, purchasePage=page, history=history, engine="auto")
+                page = result["purchasePage"]
+                self.assertEqual((page["asset"], page["budget"]), ("corporate", 10000))
+                self.assertRegex(result["text"], r"10[\s\u202f]*000")
+                self.assertFalse(result["id"])
+                self.assertIn("24.11.2026", result["text"])
+                self.assertTrue(2 <= len(result["related"]) <= 3)
+                urls = {ref["url"] for ref in result["refs"]}
+                for issue in result["related"]:
+                    row = db.execute("SELECT * FROM bonds WHERE id=?", (issue["id"],)).fetchone()
+                    self.assertNotIn(row["id"], used_ids)
+                    self.assertNotIn(row["issuer"], issuers | {card_issuer})
+                    self.assertIn(row["source"], urls)
+                    self.assertIn(row["isin"], result["text"])
+                    kind = market.execute("SELECT code FROM issue_type WHERE secid=? AND seen<=? "
+                                          "ORDER BY seen DESC LIMIT 1", (row["secid"], result["asof"])).fetchone()
+                    self.assertIn(kind[0], ("exchange_bond", "corporate_bond"))
+                    self.assertGreater(row["maturity"], self.view["date"])
+                    used_ids.add(row["id"])
+                    issuers.add(row["issuer"])
+                history.append(question)
+        changed = self.ask("а если у меня 7,5к", purchasePage=page)
+        self.assertEqual((changed["purchasePage"]["asset"], changed["purchasePage"]["budget"]), ("corporate", 7500))
+        back = self.ask("не хочу корпоративные облигации, предложи ОФЗ", purchasePage=changed["purchasePage"])
+        self.assertEqual((back["purchasePage"]["asset"], back["purchasePage"]["budget"]), ("ofz", 7500))
+        self.assertTrue(all("ОФЗ" in row["name"] for row in back["related"]))
+
+    def test_corporate_purchase_date_and_request_scope(self):
+        from ofz_catalog import _requested_asset, _purchase_words
+
+        for question in ("корпораты вместо ОФЗ", "А можно облигации компаний?", "ОФЗ не хочу, давай корпоративные"):
+            self.assertEqual(_requested_asset(_purchase_words(question.lower())), "corporate", question)
+        for question in ("что такое корпоративные облигации", "у каких корпоративных облигаций был дефолт",
+                         "предложи корпоративные облигации Газпрома", "сравни ОФЗ и корпоративные"):
+            self.assertIsNone(_requested_asset(_purchase_words(question.lower())), question)
+        result = self.ask(CORPORATE_SWITCH, id="", date="2026-11-23",
+                          purchasePage={"asof": "2026-11-24T23:59:59", "asset": "ofz", "budget": 10000})
+        self.assertFalse(result["related"])
+        self.assertIsNone(result["purchasePage"]["budget"])
+
+    def test_corporate_catalog_preserves_pre_refresh_board_and_price_inputs(self):
+        from corporate_catalog import compare_corporate, remember_corporate_catalog
+
+        with closing(sqlite3.connect(":memory:")) as db, closing(self.registry.connect()) as original:
+            original.backup(db)
+            db.row_factory = sqlite3.Row
+            at = "2026-11-24T23:59:59"
+            remember_corporate_catalog(db)
+            old = compare_corporate(db, at, {}, current_id=self.view["id"], budget=10000)
+            issue = old["related"][0]["id"]
+            db.execute("UPDATE bonds SET seen='2026-11-30T12:00:00',nominal=200000,primary_board='PACT' WHERE id=?", (issue,))
+            remember_corporate_catalog(db)
+            self.assertEqual(compare_corporate(db, at, {}, current_id=self.view["id"], budget=10000), old)
+            new = compare_corporate(db, "2026-11-30T23:59:59", {}, budget=10000)
+            self.assertNotIn(issue, [row["id"] for row in new["related"]])
+
+    def test_budget_excludes_an_issue_with_a_dated_clean_price_above_the_budget(self):
+        from corporate_catalog import compare_corporate
+
+        with closing(sqlite3.connect(":memory:")) as db, closing(self.registry.connect()) as original:
+            original.backup(db)
+            db.row_factory = sqlite3.Row
+            at = "2026-11-24T23:59:59"
+            original_selection = compare_corporate(db, at, {}, current_id=self.view["id"], budget=10000)
+            issue = original_selection["related"][0]["id"]
+            db.execute("UPDATE bonds SET nominal=200000 WHERE id=?", (issue,))
+            filtered = compare_corporate(db, at, {}, current_id=self.view["id"], budget=10000)
+            self.assertNotIn(issue, [item["id"] for item in filtered["related"]])
+            self.assertGreaterEqual(len(filtered["related"]), 2)
 
     def test_historical_purchase_uses_nominal_and_board_known_on_that_date(self):
         from ofz_catalog import compare_ofz, remember_catalog

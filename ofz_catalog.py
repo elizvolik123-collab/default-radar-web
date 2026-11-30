@@ -1,4 +1,4 @@
-"""Dated catalogue examples for the OFZ purchase dialogue."""
+"""Purchase dialogue state and dated OFZ examples from the radar catalogue."""
 from calendar import monthrange
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -11,6 +11,8 @@ _DELEGATE = re.compile(r"не знаю|не определ|не уверен|з�
 
 
 def pick_step(question, prior):
+    if _CORPORATE.search(question):
+        return None
     if _PICK.search(question):
         return "start"
     if not _PICK.search(prior):
@@ -44,6 +46,39 @@ _AMOUNT = re.compile(
     r"(?:\s*(?P<scale>тыс(?:яч(?:а|и|у)?)?\.?|[кk]|млн|миллион(?:а|ов)?))?"
     r"(?:\s*(?P<rub>₽|руб(?:л(?:ей|я|ь))?\.?|rub))?(?!\w)"
 )
+_CORPORATE = re.compile(
+    r"\b(?:корпоративн\w*(?:\s+(?:облигаци\w*|бумаг\w*|выпуск\w*|бонд\w*))?|корпорат(?:ы|ов|ами)?|"
+    r"(?:облигаци\w*|бумаг\w*|выпуск\w*|бонд\w*)\s+(?:других\s+)?компаний)\b", re.I
+)
+_ASSET = re.compile(r"\b(?P<ofz>офз)\b|" + _CORPORATE.pattern, re.I)
+_DECLINE = re.compile(
+    r"(?:\b(?:вместо|кроме|без)|\bне(?:\s+(?:хочу|нужны|надо|интересуют|давай|предлагай|показывай|мне|больше|брать|купить|покупать))*)\s*$"
+)
+_REQUEST_WORDS = frozenset(
+    "и но на из не вместо без больше нужны надо интересуют интересны предпочитаю хочу брать покупать "
+    "покупку купить выбрать вернемся верни вернись обратно теперь лучше интереснее рассмотрим рассмотрю "
+    "показывай предлагай сравнить сравни подберите подскажи подскажите только или тогда бы пожалуйста".split()
+)
+
+
+def _requested_asset(words):
+    matches = list(_ASSET.finditer(words))
+    if not matches:
+        return None
+    # Leave questions with an issuer name, an unhandled constraint or a factual topic to normal chat.
+    remainder = _ASSET.sub(" ", words)
+    if any(w not in _REQUEST_WORDS and not _OTHER_WORD.fullmatch(w) for w in remainder.split()):
+        return None
+    wanted = set()
+    previous_end = 0
+    for m in matches:
+        before = words[previous_end:m.start()]
+        rejected_after = re.match(r"\s+(?:мне\s+)?не (?:нужны|интересуют|хочу)(?=$|\s+(?:а|лучше|давай|предложи|покажи)\b)",
+                                  words[m.end():])
+        if not rejected_after and not _DECLINE.search(before):
+            wanted.add("ofz" if m["ofz"] else "corporate")
+        previous_end = m.end() + (rejected_after.end() if rejected_after else 0)
+    return wanted.pop() if len(wanted) == 1 else None
 
 
 def _purchase_words(text):
@@ -73,7 +108,8 @@ def purchase_reply(db, body, question, prior):
         if value > 0 and value <= 10**15:
             budget = round(value, 2)
 
-    other = bool(_OTHER.search(words) and all(_OTHER_WORD.fullmatch(w) for w in words.replace("-", " ").split()))
+    requested = _requested_asset(words)
+    other = bool(_OTHER.search(words) and (requested or all(_OTHER_WORD.fullmatch(w) for w in words.replace("-", " ").split())))
     delegate = bool(re.fullmatch(r"(?:не знаю\s+)?(?:предложи|посоветуй|выбери|подбери)(?:\s+(?:ты|сам[аи]?|варианты))*", words))
     start = _general_purchase(words)
     budget_turn = budget is not None and re.fullmatch(
@@ -84,16 +120,17 @@ def purchase_reply(db, body, question, prior):
         budget_turn = False  # A bare OFZ series is also five digits.
     # Keep the original explicit OFZ opening and horizon dialogue.
     explicit = pick_step(question, prior)
-    if not (start or other or budget_turn or delegate or explicit == "examples"):
-        return None
-    if explicit == "start" and budget is None:
+    if not (start or requested or other or budget_turn or delegate or explicit == "examples"):
         return None
     at = context(body)["at"]
     page = body.get("purchasePage")
     if not isinstance(page, dict) or page.get("asof") != at:
         page = {}
+    prior_asset = page.get("asset", "ofz")
+    if explicit == "start" and budget is None and not (page and requested == "ofz"):
+        return None
     prior_start = bool(_PICK.search(prior) or _general_purchase(_purchase_words(prior.casefold())))
-    if not (start or page or prior_start or explicit == "examples"):
+    if not (start or requested or page or prior_start or explicit == "examples"):
         return None
     shown = page.get("shown", [])
     shown = list(dict.fromkeys(i for i in shown if isinstance(i, str))) if isinstance(shown, list) else []
@@ -101,11 +138,17 @@ def purchase_reply(db, body, question, prior):
     if budget is None and type(previous_budget) in (int, float) and 0 < previous_budget <= 10**15:
         budget = previous_budget
     base = {"id": "", "asof": at, "mode": "Поиск по опубликованным данным", "section": "detail", "choices": []}
-    exclude = [*shown, body.get("id", "")] if other else ()
-    reply = compare_ofz(db, at, base, budget=budget, exclude_isins=exclude)
+    asset = requested or ("corporate" if prior_asset == "corporate" else "ofz")
+    if asset == "corporate":
+        from corporate_catalog import compare_corporate
+        reply = compare_corporate(db, at, base, budget=budget, exclude_ids=shown if other else (),
+                                  current_id=body.get("id", ""))
+    else:
+        exclude = [*shown, body.get("id", "")] if other else ()
+        reply = compare_ofz(db, at, base, budget=budget, exclude_isins=exclude)
     if start and budget is None and reply["related"]:
         reply["text"] += "\n\nКакую сумму планируете вложить? Посмотрю, какие данные о стоимости есть на эту дату."
-    reply["purchasePage"] = {"asof": at, "budget": budget,
+    reply["purchasePage"] = {"asof": at, "budget": budget, "asset": asset,
                              "shown": list(dict.fromkeys([*shown, *(issue["id"] for issue in reply["related"])]))}
     return reply
 
