@@ -279,10 +279,12 @@ def registry_chat_request(raw):
                 endpoint = None
         if not endpoint:
             plan = archive_plan(db, question, previous)
-        registry_plan = plan
         q = question.casefold().replace("ё", "е")
-        if _market_scope_hint(q) and _archived_breach(q) and "исполнение" not in plan[1]:
-            registry_plan = (plan[0], [*plan[1], "исполнение"])
+        registry_plan = plan
+        # A calendar prediction cannot override an explicit description of a missed
+        # market-wide payment. Keep named issuers on the normal issue route.
+        if _market_scope_hint(q) and _archived_breach(q):
+            registry_plan = (plan[0], ["исполнение"])
 
         if _register_from_plan(question, registry_plan, filters):
             reply = result(filters)
