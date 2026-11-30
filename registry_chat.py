@@ -249,12 +249,18 @@ def registry_chat_request(raw):
     question = body["question"].strip()[:2000]
     with closing(connect()) as db:
         history = body.get("history") or []
+        prior = history[-1] if history else ""
         pick_step = getattr(dialogue, "ofz_pick_step", None)
-        if pick_step and not body.get("choice_id") and pick_step(question, history[-1] if history else ""):
-            previous = [{"role": "user", "content": text} for text in history[-4:]]
-            reply = live_answer(db, context(body), question, previous, saved_plan=([], []),
-                                mode_label="Поиск по опубликованным данным")
-            return json.dumps(reply, ensure_ascii=False, allow_nan=False)
+        if pick_step and not body.get("choice_id") and not body.get("trend_key"):
+            import ofz_catalog
+            purchase = getattr(ofz_catalog, "purchase_reply", None)
+            reply = purchase(db, body, question, prior) if purchase else None
+            if reply is None and pick_step(question, prior):
+                previous = [{"role": "user", "content": text} for text in history[-4:]]
+                reply = live_answer(db, context(body), question, previous, saved_plan=([], []),
+                                    mode_label="Поиск по опубликованным данным")
+            if reply is not None:
+                return json.dumps(reply, ensure_ascii=False, allow_nan=False)
         filters = _registry_scope(db, body, question)
         if filters is None:
             return dispatch(raw)
