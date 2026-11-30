@@ -480,7 +480,9 @@ async function ask(q,choiceId='',selection={}){
   try{
     const reply=registry
       ? await api('/api/registry-defaults',{date:view.date,time:view.time,...registry})
-      : await api('/api/chat',{...view,...selection,engine:$('chatEngine').value,question:q,choice_id:choiceId,registryPage:list.at(-2)?.registryPage,history:list.slice(0,-1).filter(m=>m.user).slice(-4).map(m=>m.user)});
+      : await api('/api/chat',{...view,...selection,engine:$('chatEngine').value,question:q,choice_id:choiceId,
+          registryPage:list.at(-2)?.registryPage,purchasePage:list.at(-2)?.purchasePage,
+          history:list.slice(0,-1).filter(m=>m.user).slice(-4).map(m=>m.user)});
     list.push({...reply,view});agentStage('Ответ сформирован');
     if(state.tab==='chat'&&chatKey()===key&&reply.id&&reply.id!==state.id&&!reply.choices.length){
       state={...state,id:reply.id,specific:'1',point:'',event:'',week:'',board:''};

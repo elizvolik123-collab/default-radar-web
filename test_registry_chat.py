@@ -85,6 +85,64 @@ class RegisterDialogueTest(unittest.TestCase):
             with self.subTest(question=question):
                 self.assertNotEqual(self.ask(question)["mode"], "Реестр Московской биржи")
 
+    def test_purchase_conversation_keeps_budget_and_excludes_all_shown_issues(self):
+        history, page, seen = [], None, set()
+        for i, question in enumerate(("что мне купить", "у меня 10к", "Хочу другие", "иных вариантов нет?",
+                                      "а что-нибудь ещё?", "Покажи ещё")):
+            answer = self.ask(question, engine="auto", history=history[-4:], purchasePage=page)
+            page = answer["purchasePage"]
+            issues = {item["id"] for item in answer["related"]}
+            self.assertEqual(len(issues), 3)
+            self.assertFalse(answer["id"])
+            self.assertEqual(answer["asof"][:10], self.view["date"])
+            self.assertNotIn("РЖД", answer["text"])
+            self.assertTrue(answer["refs"])
+            if i:
+                self.assertEqual(page["budget"], 10000)
+                self.assertRegex(answer["text"], r"10[\s\u202f]*000")
+                self.assertIn("23.11.2026", answer["text"])
+                self.assertIn("НКД", answer["text"])
+                self.assertTrue(any("цена закрытия" in ref["label"] for ref in answer["refs"]))
+            if i >= 2:
+                self.assertFalse(seen & issues)
+            seen |= issues
+            self.assertEqual(set(page["shown"]), seen)
+            history.append(question)
+
+    def test_purchase_continuations_respect_topic_currency_and_cutoff(self):
+        opening = self.ask("что мне купить")
+        for question in ("Когда купон по этой бумаге?", "Хочу другие акции", "У меня 10 тысяч долларов"):
+            with self.subTest(question=question):
+                reply = self.ask(question, history=["что мне купить"], purchasePage=opening["purchasePage"])
+                self.assertNotIn("purchasePage", reply)
+        self.assertNotIn("purchasePage", self.ask("Хочу другие", id="", date="2026-11-23",
+                                                 purchasePage=opening["purchasePage"]))
+        self.assertNotIn("purchasePage", self.ask("Хочу другие", history=["Когда купон у РЖД?"]))
+        delegated = self.ask("не знаю, предложи ты", history=["что мне купить"], purchasePage=opening["purchasePage"])
+        self.assertTrue(delegated["related"])
+        self.assertFalse(delegated["text"].endswith("?"))
+
+    def test_budget_can_be_provided_upfront_and_corrected(self):
+        opening = self.ask("Подскажи, что можно купить на 10 тысяч рублей?")
+        self.assertEqual(opening["purchasePage"]["budget"], 10000)
+        changed = self.ask("а если у меня 7,5k", purchasePage=opening["purchasePage"])
+        self.assertEqual(changed["purchasePage"]["budget"], 7500)
+        self.assertRegex(changed["text"], r"7[\s\u202f]*500")
+
+    def test_historical_purchase_uses_nominal_and_board_known_on_that_date(self):
+        from ofz_catalog import compare_ofz, remember_catalog
+        at = "2026-11-24T23:59:59"
+        with closing(sqlite3.connect(":memory:")) as db, closing(self.registry.connect()) as original:
+            original.backup(db)
+            db.row_factory = sqlite3.Row
+            remember_catalog(db)
+            before = compare_ofz(db, at, {}, budget=10000)
+            self.assertIn("23.11.2026", before["text"])
+            issue = before["related"][0]["id"]
+            db.execute("UPDATE bonds SET seen='2026-11-30T12:00:00',nominal=2000,primary_board='PACT' WHERE id=?", (issue,))
+            remember_catalog(db)
+            self.assertEqual(compare_ofz(db, at, {}, budget=10000), before)
+
     def test_ofz_followup_returns_distinct_current_issues_with_sources(self):
         from analytics import search
 
