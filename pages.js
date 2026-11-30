@@ -27,8 +27,11 @@
       try{
         const r=await fetch(endpoint,{method:'POST',credentials:'omit',headers:{'Content-Type':'application/json','X-Radar':'1'},body:JSON.stringify(body),signal:AbortSignal.timeout(140000)});
         if(r.ok){const result=await r.json();if(result.mode!=='Модель временно недоступна')return result;}
-      }catch{/* The dated archive can still answer inside the site. */}
+      }catch{/* Show the Live connection error below. */}
+      throw Error('Нет ответа от сервера помощника. Повторите вопрос позже.');
     }
+    if(body && url==='/api/chat' && body.mode!=='demo' && body.engine!=='archive' && !groq)
+      throw Error('Для Live не настроен сервер помощника.');
     const id = ++nextId;
     return new Promise((resolve, reject) => {
       pending.set(id, {resolve, reject});
