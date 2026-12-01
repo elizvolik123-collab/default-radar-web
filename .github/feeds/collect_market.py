@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS bond_session(secid TEXT,board TEXT,day TEXT,time TEXT
  PRIMARY KEY(secid,board,day,observed));
 CREATE TABLE IF NOT EXISTS index_session(code TEXT,day TEXT,time TEXT,observed TEXT,value REAL,
  open REAL,high REAL,low REAL,previous REAL,PRIMARY KEY(code,day,observed));
+CREATE TABLE IF NOT EXISTS bond_history_downloads(day TEXT PRIMARY KEY);
 """
 
 
@@ -214,7 +215,6 @@ def indices(db):
 def current_session(db):
     """Save dated observations separately from official daily closes."""
     day = datetime.now(MSK).date().isoformat()
-    boards = {"TQCB", "TQOB", "TQOD", "TQIR", "TQOY"}
     def stamp(r, clock):
         observed = (r.get("SYSTIME") or "").replace(" ", "T")
         return (observed[:10] == day and re.fullmatch(r"\d\d:\d\d:\d\d", clock or "")
@@ -227,7 +227,7 @@ def current_session(db):
         batch = []
         for r in records(doc,"marketdata"):
             key = (r["SECID"],r["BOARDID"])
-            if key[1] not in boards or not stamp(r,r.get("TIME")) or not (r.get("NUMTRADES") or 0)>0 or not (r.get("LAST") or 0)>0:
+            if not key[1] or not stamp(r,r.get("TIME")) or not (r.get("NUMTRADES") or 0)>0 or not (r.get("LAST") or 0)>0:
                 continue
             batch.append((*key,day,r["TIME"],now(),r["LAST"],r.get("OPEN"),r.get("HIGH"),r.get("LOW"),
                           r.get("VOLTODAY"),r.get("VALTODAY"),r["NUMTRADES"],currencies.get(key)))
@@ -417,16 +417,15 @@ def save_sessions(db,batch):
 
 
 def history(db, days=8):
-    end=date.today()-timedelta(days=1)
-    db.execute("CREATE TABLE IF NOT EXISTS session_downloads(day TEXT PRIMARY KEY)")
-    existing={r[0] for r in db.execute("SELECT day FROM session_downloads")}
+    end=datetime.now(MSK).date()-timedelta(days=1)
+    existing={r[0] for r in db.execute("SELECT day FROM bond_history_downloads")}
     dates=[end-timedelta(days=n) for n in range(days)]
     def get(day):
         path="history/engines/stock/markets/bonds/securities"
         args={"date":day.isoformat(),"history.columns":"SECID,BOARDID,TRADEDATE,OPEN,HIGH,LOW,CLOSE,VALUE,VOLUME,CURRENCYID,NUMTRADES,YIELDCLOSE,TRADINGSESSION"}
         result=[]
         for r in pages(path,"history",**args):
-            if r.get("TRADINGSESSION") in (None,3) and r["BOARDID"] in ("TQCB","TQOB","TQOD","TQIR","TQOY") and r["NUMTRADES"] and r["CLOSE"] is not None:
+            if str(r.get("TRADINGSESSION")) in ("None","3") and r["BOARDID"] and r["NUMTRADES"] and r["CLOSE"] is not None:
                 result.append(r)
         return result
     with ThreadPoolExecutor(4) as pool:
@@ -436,7 +435,7 @@ def history(db, days=8):
             except (OSError, ValueError) as exc:
                 print("MOEX history",day,type(exc).__name__,flush=True); continue
             save_sessions(db,batch)
-            with db:db.execute("INSERT OR IGNORE INTO session_downloads VALUES(?)",(day.isoformat(),))
+            with db:db.execute("INSERT OR IGNORE INTO bond_history_downloads VALUES(?)",(day.isoformat(),))
             print("MOEX history",day,len(batch),flush=True)
 
 

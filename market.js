@@ -187,7 +187,7 @@ function applyIndexTick(r,day){
   const key=marketKey(undefined,r.SECID), prior=tapeView.byKey.get(key);
   const s=macroCut===tapeCut()&&macroRows.find(s=>s.code===r.SECID);
   if(prior?.day===day&&prior.time>time||s?.day===day&&s.time>time)return;
-  const previous=r.LASTVALUE??(s?.day===day?s.previous:s?.value);
+  const previous=(s?.day===day?s.previous:s?.value)??r.LASTVALUE;
   tapeView.byKey.set(key,{day,time,value,previous});
   if(!s)return;
   Object.assign(s,{day,time,value,previous});
