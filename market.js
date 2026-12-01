@@ -1,6 +1,7 @@
 'use strict';
 let activeMacro = 'RGBI', marketWindow = 90, macroRows = [];
-let macroSnapshot;
+let macroSnapshot, macroCut;
+const marketStamp=s=>dt(s.day,false)+(s.time?' · '+s.time+' МСК':'');
 const macroCache = new Map();
 function seriesPlot(points, label, unit, step=false) {
   if (!points.length) return '<p class="empty">Наблюдения за выбранный период отсутствуют.</p>';
@@ -25,17 +26,18 @@ function changeText(s) {
 }
 function marketDashboard(m) {
   macroSnapshot=m;
+  macroCut=tapeCut();
   macroRows=m.series;
   const row=m.series.find(s=>s.code===activeMacro)||m.series[0];
   if (!row) return '<section class="panel"><h2>Рыночные индикаторы</h2><p>За выбранную дату данные отсутствуют.</p></section>';
   const points=row.points.filter(p=>p[0]>=dtadd(row.day,1-marketWindow));
   return '<section class="panel macro" id="macroPanel"><div id="market-material" aria-hidden="true"></div><h2>Рыночные индикаторы</h2><div class="macro-grid">'+m.series.map(s=>
-    '<button class="macro-card '+(s.code===row.code?'selected':'')+'" data-index="'+esc(s.code)+'" aria-pressed="'+(s.code===row.code)+'"><small>'+esc(s.label)+'</small><strong>'+fmt(s.value)+' '+esc(s.unit)+'</strong><span>'+esc(changeText(s))+' · '+dt(s.day,false)+'</span></button>').join('')+
+    '<button class="macro-card '+(s.code===row.code?'selected':'')+'" data-index="'+esc(s.code)+'" aria-pressed="'+(s.code===row.code)+'"><small>'+esc(s.label)+'</small><strong>'+fmt(s.value)+' '+esc(s.unit)+'</strong><span>'+esc(changeText(s))+' · '+esc(marketStamp(s))+'</span></button>').join('')+
     '</div><div class="section-head"><div><h3>'+esc(row.label)+'</h3><span class="minor">'+esc(row.code)+' · '+esc(row.unit)+'</span></div>'+
     (row.code==='KEY'?'<div class="seg">'+[30,90,365,730].map(n=>'<button data-market-days="'+n+'" class="'+(n===marketWindow?'sel':'')+'">'+(n>=365?(n/365)+' г':n+' д')+'</button>').join('')+'</div>':'')+'</div>'+
     (row.code==='KEY'?seriesPlot(points,row.label,row.unit,true):'<exchange-chart data-index-chart="'+esc(row.code)+'"></exchange-chart>')+
     '<p class="sub">'+esc(indexMeaning[row.code]||'')+'</p><div class="sourcebar">'+(row.code==='KEY'?link(row.url,'Банк России'):
-      link('https://www.moex.com/ru/indices','ПАО Московская Биржа')+' '+link(row.candles_url||row.url,'Исходный ряд · '+row.code))+'<span>Данные на '+dt(row.day)+'</span></div>'+curvePanel(m.curve)+corporatePanel(m.corporate)+'</section>';
+      link('https://www.moex.com/ru/indices','ПАО Московская Биржа')+' '+link(row.candles_url||row.url,'Исходный ряд · '+row.code))+'<span data-index-stamp>Данные на '+esc(marketStamp(row))+'</span></div>'+curvePanel(m.curve)+corporatePanel(m.corporate)+'</section>';
 }
 function corporatePanel(rows){
   if(!rows?.length)return '';
@@ -179,6 +181,33 @@ function tapeTrade(q,day){
     ||!Number.isFinite(q.LAST)||q.SYSTIME?.slice(0,10)!==day||q.TIME>q.SYSTIME.slice(11,19))return null;
   return {day,time:q.TIME,value:q.LAST};
 }
+function applyIndexTick(r,day){
+  const time=r.TIME||r.UPDATETIME, value=r.CURRENTVALUE;
+  if(r.TRADEDATE!==day||!Number.isFinite(value)||!/^\d\d:\d\d:\d\d$/.test(time||''))return;
+  const key=marketKey(undefined,r.SECID), prior=tapeView.byKey.get(key);
+  const s=macroCut===tapeCut()&&macroRows.find(s=>s.code===r.SECID);
+  if(prior?.day===day&&prior.time>time||s?.day===day&&s.time>time)return;
+  const previous=r.LASTVALUE??(s?.day===day?s.previous:s?.value);
+  tapeView.byKey.set(key,{day,time,value,previous});
+  if(!s)return;
+  Object.assign(s,{day,time,value,previous});
+  if(s.points.at(-1)?.[0]===day)s.points.pop();
+  s.points.push([day,value]);
+  s.candles??=[];
+  if(s.candles.at(-1)?.[0]===day)s.candles.pop();
+  s.candles.push([day,r.OPENVALUE,r.HIGH,r.LOW,value,null]);
+  const tile=document.querySelector('[data-index="'+CSS.escape(r.SECID)+'"]');
+  if(tile){
+    tile.querySelector('strong').textContent=fmt(value)+' '+s.unit;
+    tile.querySelector('span').textContent=changeText(s)+' · '+marketStamp(s);
+  }
+  const chart=document.querySelector('[data-index-chart="'+CSS.escape(r.SECID)+'"]');
+  if(chart){
+    chart.refreshRows?.();
+    const stamp=document.querySelector('[data-index-stamp]');
+    if(stamp)stamp.textContent='Данные на '+marketStamp(s);
+  }
+}
 async function refreshTape(snapshotRows) {
   const cut=tapeCut();
   if(cut!==tapeView.cut){stopTapeFeed();tapeView.cut=cut;tapeView.archive=[];tapeView.byKey.clear();drawTape();}
@@ -214,11 +243,10 @@ async function refreshTape(snapshotRows) {
     const codes=rows.filter(s=>s.code!=='KEY'&&!s.board).map(s=>s.code);
     if(codes.length)batches.push((async()=>{
       const doc=await official('engines/stock/markets/index/securities',{securities:codes.join(','),'iss.only':'marketdata',
-        'marketdata.columns':'SECID,CURRENTVALUE,LASTVALUE,TRADEDATE,UPDATETIME'},signal);
+        'marketdata.columns':'SECID,CURRENTVALUE,LASTVALUE,OPENVALUE,HIGH,LOW,TRADEDATE,TIME,UPDATETIME'},signal);
       if(!active()||!canStream())return;
       for(const r of issRows(doc.marketdata)){
-        if(codes.includes(r.SECID)&&r.TRADEDATE===day&&Number.isFinite(r.CURRENTVALUE))
-          tapeView.byKey.set(marketKey(undefined,r.SECID),{day,value:r.CURRENTVALUE,previous:r.LASTVALUE,time:r.UPDATETIME});
+        if(codes.includes(r.SECID))applyIndexTick(r,day);
       }
     })());
     const results=await Promise.allSettled(batches);
@@ -257,7 +285,7 @@ function renderBondQuote(item){
   if(!region||item!==data)return;
   const trade=item.exchangeTrade,last=item.quotes.at(-1)||item.last;
   const price=trade?.PRICE??last?.price;
-  const timing=trade?dt(trade.TRADEDATE)+' · '+trade.TRADETIME+' МСК':last?.day?dt(last.day)+' · время сделки отсутствует':'Нет подтверждённой цены';
+  const timing=trade?dt(trade.TRADEDATE)+' · '+trade.TRADETIME+' МСК':last?.day?dt(last.day)+(last.time?' · '+last.time+' МСК':' · время сделки отсутствует'):'Нет подтверждённой цены';
   const summaryPrice=document.getElementById('summary-price');
   if(summaryPrice){
     summaryPrice.textContent=price==null?'Нет данных':fmt(price,4)+' % ном.';
@@ -320,7 +348,8 @@ async function refreshBondSession(feed){
       if(trade && (!item.quotes.length||trade.TRADEDATE>=item.quotes.at(-1).day) && !item.exchangeTrade)item.exchangeTrade=trade;
     } else if(!candle){
       item.sessionStatus='ISS · свеча и журнал сделок синхронизируются';
-    } else if(!item.exchangeTrade||sessionDate(item.exchangeTrade)!==day||trade.TRADENO>=item.exchangeTrade.TRADENO){
+    } else if((item.last?.day!==day||!item.last.time||trade.TRADETIME>=item.last.time)
+      && (!item.exchangeTrade||sessionDate(item.exchangeTrade)!==day||trade.TRADENO>=item.exchangeTrade.TRADENO)){
       const currency=archiveCurrency(item);
       if(currency)item.exchangeCurrency=currency;
       item.exchangeTrade=trade;item.sessionStatus='MOEX ISS · задержка публичного потока 15 мин'+(derived?' · дневная свеча по минутным данным':'');

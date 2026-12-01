@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '25 19 * * *'
+    - cron: '15 7,10,13,16 * * 1-5'
 concurrency:
   group: bond-radar-pages
   cancel-in-progress: false
@@ -19,14 +20,17 @@ jobs:
       - name: Check chat routing
         run: node --test registry-chat.test.cjs
       - name: Install CBR archive reader
-        if: github.event_name != 'push'
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '25 19 * * *'
         run: sudo apt-get update -qq && sudo apt-get install -y libarchive-tools
       - name: Prepare site and data
         env:
+          SCHEDULE: ${{ github.event.schedule }}
           EVENT: ${{ github.event_name }}
           INTERFAX_API_KEY: ${{ secrets.INTERFAX_API_KEY }}
         run: |
-          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then
+          if [ "$SCHEDULE" = "15 7,10,13,16 * * 1-5" ]; then
+            python3 .github/feeds/refresh_site.py --quotes
+          elif [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then
             python3 .github/feeds/refresh_site.py --refresh
           else
             python3 .github/feeds/refresh_site.py

@@ -59,10 +59,11 @@ class ExchangeChart extends HTMLElement {
     const index = this.hasAttribute('data-index-chart');
     const item = index ? macroRows.find(s=>s.code===this.dataset.indexChart) : data;
     if (!item) return;
+    const indexRows=()=>item.candles?.length ? item.candles.map(([time,open,high,low,close,turnover])=>({time,open,high,low,close,turnover}))
+      : item.points.map(([time,close])=>({time,close}));
     const o = index ? {
       name:item.label, symbol:item.code, unit:'п.', currency:'₽', interval:'month',
-      rows:item.candles?.length ? item.candles.map(([time,open,high,low,close,turnover])=>({time,open,high,low,close,turnover}))
-        : item.points.map(([time,close])=>({time,close}))
+      rows:indexRows()
     } : {
       name:item.bond.name,symbol:[item.bond.secid,item.board].filter(Boolean).join(' · '),
       unit:'% ном.', interval:'day', currency:cashCurrency(item.quotes.find(r=>r.currency)?.currency),
@@ -185,8 +186,9 @@ class ExchangeChart extends HTMLElement {
       selection=undefined;finish();
     };
     this.refreshRows=()=>{
-      if(index||!this.chart)return;
-      o.rows=bondRows();o.currency=cashCurrency(item.exchangeCurrency||item.quotes.find(r=>r.currency)?.currency);
+      if(!this.chart)return;
+      o.rows=index?indexRows():bondRows();
+      if(!index)o.currency=cashCurrency(item.exchangeCurrency||item.quotes.find(r=>r.currency)?.currency);
       const next=aggregateSessions(selectedRows(),interval), previous=bars;
       const scale=chart.timeScale(), range=scale.getVisibleLogicalRange();
       const left=Math.max(0,Math.min(previous.length-1,Math.floor(range?.from??0)));

@@ -57,9 +57,10 @@ def run():
         for name in ("collect_market.py","collect_fns_totals.py","collect_bank_reports.py","collect_payments.py","market_disclosures.py","disclosure_feed.py","statement_reader.py","sync.py","export_feed.py"):
             shutil.copy2(tools/name,work/name)
         shutil.copy2(tools/"moex-root.pem",work/"data/moex-root.pem")
+        subprocess.run([sys.executable,"-c","import sqlite3; from collect_market import SCHEMA,DATABASE; sqlite3.connect(DATABASE).executescript(SCHEMA)"],cwd=work,check=True)
         # Code-only releases must preserve observations acquired between deployments.
         tables={
-            "market":("fns_releases","fns_totals","cbr_identity","terms","series","index_candles","reports","report_editions","headlines","daily","sessions","session_downloads","curve","corporate_yields","filings","filing_numbers","issue_type","bond_yields","issuer_sector","disclosure_cursor"),
+            "market":("fns_releases","fns_totals","cbr_identity","terms","series","index_candles","bond_session","index_session","reports","report_editions","headlines","daily","sessions","session_downloads","curve","corporate_yields","filings","filing_numbers","issue_type","bond_yields","issuer_sector","disclosure_cursor"),
             "radar":("issuers","bonds","boards","plans","moex_defaults","registry_checks","ofz_catalog_history","corporate_catalog_history"),
             "payment_history":("evidence","announced","payment_journal","journal_days","prices","instruments"),
         }
@@ -96,6 +97,10 @@ def run():
             if outcome.returncode:
                 print("::warning::Часть источников недоступна. Для них сохранены последние датированные значения.")
             subprocess.run([sys.executable,"payment_journal.py"],cwd=work,check=True)
+        if "--quotes" in sys.argv:
+            result=subprocess.run([sys.executable,"-u","collect_market.py","rate","curve","yields","terms","indices","history"],cwd=work)
+            if result.returncode:print("::warning::Some official sources did not return updated observations.")
+        subprocess.run([sys.executable,"-u","collect_market.py","session"],cwd=work,check=True)
         shutil.copy2(tools/"cohort_validation.py",work/"cohort_validation.py")
         subprocess.run([sys.executable,"cohort_validation.py"],cwd=work,check=True)
         shutil.copy2(work/"data/cohort_validation.csv",stage/"research/cohort_validation.csv")

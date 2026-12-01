@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS issue_type(secid TEXT,seen TEXT,code TEXT,PRIMARY KEY
 CREATE TABLE IF NOT EXISTS issuer_sector(inn TEXT,day TEXT,sector TEXT,url TEXT,PRIMARY KEY(inn,day,sector));
 CREATE TABLE IF NOT EXISTS bond_yields(secid TEXT,board TEXT,day TEXT,ytm REAL,duration REAL,
  zspread REAL,PRIMARY KEY(secid,board,day));
+CREATE TABLE IF NOT EXISTS bond_session(secid TEXT,board TEXT,day TEXT,time TEXT,observed TEXT,price REAL,
+ open REAL,high REAL,low REAL,quantity REAL,volume REAL,trades INTEGER,currency TEXT,
+ PRIMARY KEY(secid,board,day,observed));
+CREATE TABLE IF NOT EXISTS index_session(code TEXT,day TEXT,time TEXT,observed TEXT,value REAL,
+ open REAL,high REAL,low REAL,previous REAL,PRIMARY KEY(code,day,observed));
 """
 
 
@@ -204,6 +209,68 @@ def indices(db):
                 db.executemany("INSERT OR REPLACE INTO index_candles VALUES(?,?,?,?,?,?,?)",candles)
             print(code, len(candles), "OHLC", closes[0][1], closes[-1][1], flush=True)
     if failures:raise ValueError("Не получены индексы "+", ".join(failures))
+
+
+def current_session(db):
+    """Save dated observations separately from official daily closes."""
+    day = datetime.now(MSK).date().isoformat()
+    boards = {"TQCB", "TQOB", "TQOD", "TQIR", "TQOY"}
+    def stamp(r, clock):
+        observed = (r.get("SYSTIME") or "").replace(" ", "T")
+        return (observed[:10] == day and re.fullmatch(r"\d\d:\d\d:\d\d", clock or "")
+                and clock <= observed[11:19] and (r.get("TRADEDATE") or day) == day)
+
+    def bonds():
+        doc = iss("engines/stock/markets/bonds/securities", **{"iss.only":"marketdata,securities",
+            "securities.columns":"SECID,BOARDID,CURRENCYID"})
+        currencies = {(r["SECID"],r["BOARDID"]):r.get("CURRENCYID") for r in records(doc,"securities")}
+        batch = []
+        for r in records(doc,"marketdata"):
+            key = (r["SECID"],r["BOARDID"])
+            if key[1] not in boards or not stamp(r,r.get("TIME")) or not (r.get("NUMTRADES") or 0)>0 or not (r.get("LAST") or 0)>0:
+                continue
+            batch.append((*key,day,r["TIME"],now(),r["LAST"],r.get("OPEN"),r.get("HIGH"),r.get("LOW"),
+                          r.get("VOLTODAY"),r.get("VALTODAY"),r["NUMTRADES"],currencies.get(key)))
+        return batch
+
+    def indices_now():
+        doc = iss("engines/stock/markets/index/securities", securities=",".join(INDICES), **{"iss.only":"marketdata"})
+        batch = []
+        ticks={}
+        for r in records(doc,"marketdata"):
+            clock = r.get("TIME") or r.get("UPDATETIME")
+            if r["SECID"] not in INDICES or r.get("TRADEDATE")!=day or not re.fullmatch(r"\d\d:\d\d:\d\d",clock or "") or not (r.get("CURRENTVALUE") or 0)>0:
+                continue
+            ticks[r["SECID"]]=(r["SECID"],day,clock,now(),r["CURRENTVALUE"],r.get("OPENVALUE"),
+                          r.get("HIGH"),r.get("LOW"),r.get("LASTVALUE"))
+        for code in INDICES:
+            tick=ticks.get(code)
+            if tick and all(v is not None for v in tick[5:8]):
+                batch.append(tick)
+                continue
+            try:
+                doc=iss(f"engines/stock/markets/index/securities/{code}/candles",interval=24,**{"from":day,"till":day})
+                candle=next((c for c in records(doc,"candles") if c["begin"][:10]==day and c.get("close")),None)
+            except (OSError,KeyError,ValueError):
+                candle=None
+            if candle:
+                seen=now()
+                batch.append((code,day,seen[11:19],seen,candle["close"],candle["open"],candle["high"],candle["low"],None))
+            elif tick:
+                batch.append(tick)
+        return batch
+
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [(pool.submit(bonds),"bond_session",13), (pool.submit(indices_now),"index_session",9)]
+        for job, table, size in jobs:
+            try:
+                rows = job.result()
+            except (KeyError, OSError, ValueError) as exc:
+                print("::warning::", table, type(exc).__name__, str(exc), flush=True)
+                continue
+            with db:
+                db.executemany(f"INSERT OR REPLACE INTO {table} VALUES({','.join('?' for _ in range(size))})",rows)
+            print(table, day, len(rows), "observations", flush=True)
 
 
 def curve_rows(raw):
@@ -375,7 +442,7 @@ def history(db, days=8):
 
 if __name__=="__main__":
     commands={"fundamentals":fundamentals,"quarters":quarters,"indices":indices,"curve":curve,"yields":corporate_yields,"disclosures":gateway,"rate":key_rate,"terms":bond_terms,"news":telegram,"history":history}
-    commands.update(types=issue_types,spreads=bond_yields,sectors=issuer_sectors)
+    commands.update(types=issue_types,spreads=bond_yields,sectors=issuer_sectors,session=current_session)
     parser=argparse.ArgumentParser()
     parser.add_argument("sections",nargs="*",choices=list(commands))
     args=parser.parse_args()
