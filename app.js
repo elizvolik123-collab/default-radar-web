@@ -406,7 +406,7 @@ function renderChat(){
 }
 function messageHtml(m,index){
   if(m.user)return '<div class="bubble user"><small>Вы</small><p>'+esc(m.user)+'</p></div>';
-  const label=m.mode==='Ошибка запроса'||m.mode==='Реестр Московской биржи'?m.mode:
+  const label=['Календарь выплат','Каталог выпусков'].includes(m.mode)?m.mode:m.mode==='Ошибка запроса'||m.mode==='Реестр Московской биржи'?m.mode:
     /архив|поиск|опубликован/i.test(m.mode)?'Поиск по опубликованным данным':'Помощник радара';
   let answer=m.text||'';
   if(m.mode==='Ошибка запроса' && /юки|yuki/i.test(answer)){
@@ -417,18 +417,61 @@ function messageHtml(m,index){
   }
   const cited=esc(answer).replace(/\[(\d+)\]/g,(mark,n)=>m.refs[n-1]?'<a class="cite" href="'+safe(m.refs[n-1].url)+'" target="_blank" rel="noopener noreferrer" title="'+esc(m.refs[n-1].label)+'">'+mark+'</a>':mark);
   const choices=m.choices||[];
-  const choose=choices.length?'<label class="series-search">Серия или ISIN<input type="search" data-series="'+index+'" aria-label="Уточнить серию" placeholder="Уточнить серию в каталоге"></label><div class="chips" id="choices-'+index+'">'+choiceButtons(choices.slice(0,8),index)+'</div>':'';
+  const choose=choices.length?'<label class="series-search">Серия или ISIN<input type="search" data-series="'+index+'" aria-label="Уточнить серию" placeholder="Уточнить серию в каталоге"></label><div class="chips" id="choices-'+index+'">'+(m.catalogChoices?catalogButtons(choices,index):choiceButtons(choices.slice(0,8),index))+'</div>':'';
   const references=m.refs.map((r,i)=>link(r.url,'['+(i+1)+'] '+r.label,'proof')).join('');
   const related=(m.related||[]).filter(b=>b.id!==m.id).map(b=>'<button class="textbtn" data-other="'+esc(b.id)+'">'+esc(b.name)+' →</button>').join('');
   return '<div class="bubble"><small>'+esc(label)+'</small><div class="answer-body">'+cited.split(/\n\s*\n/).map(p=>'<p>'+p+'</p>').join('')+'</div>'+(references?'<details open class="answer-sources"><summary>Источники · '+m.refs.length+'</summary>'+references+'</details>':'')+choose+'<div class="row-links">'+(m.issuerAnswer&&!choices.length&&!m.id?'<button class="textbtn" data-issuer-report="'+index+'">Открыть в аналитике →</button>':'')+(!choices.length&&m.id?'<button class="textbtn" data-return="'+esc(m.section)+'" data-message="'+index+'" data-id="'+esc(m.id)+'">Открыть в аналитике →</button>':'')+related+'</div></div>';
 }
 function choiceButtons(items,index){return items.map(b=>'<button class="lightbtn" data-choice="'+esc(b.id)+'" data-message="'+index+'">'+esc(b.name)+' · '+esc(b.isin||b.id)+'</button>').join('');}
+function catalogButtons(rows,index){
+  const first=choiceButtons(rows.slice(0,8),index);
+  return rows.length<=8?first:first+'<details><summary>Ещё выпусков: '+(rows.length-8)+'</summary><div class="chips">'+choiceButtons(rows.slice(8),index)+'</div></details>';
+}
+function searchKey(value){return String(value||'').toLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}]/gu,'');}
+let suggestTimer,suggestVersion=0;
+function clearChatSuggestions(){
+  ++suggestVersion;clearTimeout(suggestTimer);document.getElementById('draft-issues')?.remove();
+}
+const chatDraft=':is(#askForm,#optical-prompt) textarea';
+document.addEventListener('input',e=>{
+  if(!e.target.matches(chatDraft))return;
+  clearChatSuggestions();
+  const field=e.target,query=field.value.trim(),key=searchKey(query),version=suggestVersion,scope=chatKey();
+  if(key.length<2||query.length>65||query.split(/\s+/).length>7||/[?!]/.test(query)||state.tab!=='chat'||loadingChat)return;
+  suggestTimer=setTimeout(async()=>{
+    const p=params();p.set('q',query);
+    try{
+      const result=await api('/api/search?'+p);
+      if(version!==suggestVersion||scope!==chatKey()||state.tab!=='chat'||loadingChat||field.value.trim()!==query||document.activeElement!==field)return;
+      const rows=result.items.filter(b=>b.isin&&!b.partial&&[b.name,b.short,b.isin,b.issuer_name].some(v=>searchKey(v).includes(key))).slice(0,5);
+      if(!rows.length||rows.length===1&&rows[0].isin===query.toUpperCase())return;
+      const group=document.createElement('div');group.id='draft-issues';group.className='bubble';
+      group.setAttribute('role','group');group.setAttribute('aria-label','Подходящие выпуски');
+      group.innerHTML='<small>Выбрать ISIN для вопроса</small><div class="chips">'+rows.map(b=>'<button type="button" class="lightbtn" data-draft-isin="'+esc(b.isin)+'">'+esc(b.name)+' · '+esc(b.isin)+'</button>').join('')+'</div>';
+      group.addEventListener('click',event=>{
+        const isin=event.target.closest('[data-draft-isin]')?.dataset.draftIsin;if(!isin)return;
+        // Use the native setter so the optional React composer receives the same input event.
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,isin+' ');
+        field.focus();field.dispatchEvent(new Event('input',{bubbles:true}));
+      });
+      $('dialogue').append(group);$('dialogue').scrollTop=$('dialogue').scrollHeight;
+    }catch{/* Submitting the question still resolves the name through the catalogue. */}
+  },280);
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&(e.target.matches(chatDraft)||e.target.closest('#draft-issues')))clearChatSuggestions();});
+
 let seriesTimer;
 document.addEventListener('input',e=>{
   if(e.target.dataset.series===undefined)return;
   const input=e.target,index=+input.dataset.series,key=chatKey(),m=chats.get(key)?.[index];
   if(!m)return;
   clearTimeout(seriesTimer);
+  if(m.catalogChoices){
+    const key=searchKey(input.value);
+    const matches=m.choices.filter(b=>[b.name,b.short,b.isin].some(v=>searchKey(v).includes(key)));
+    $('choices-'+index).innerHTML=catalogButtons(matches,index)||'Выпуск с таким названием или ISIN не найден.';
+    return;
+  }
   seriesTimer=setTimeout(async()=>{
     const q=input.value.trim(),p=params();p.set('q',q||m.query||'');
     if(m.issuer)p.set('issuer',m.issuer);
@@ -470,9 +513,10 @@ function registryListRequest(question, previous) {
 }
 async function ask(q,choiceId='',selection={}){
   if(loadingChat||!q.trim())return;
+  clearChatSuggestions();
   const key=chatKey(),list=chats.get(key)||[];
   const registry=choiceId?null:registryListRequest(q,list.at(-1));
-  if(state.id&&!data&&!registry)return;
+
   if(matchMedia('(max-width:760px)').matches && document.activeElement===$('question')) $('question').blur();
   chats.set(key,list);list.push({user:q});loadingChat=true;
   $('askForm').querySelector('button').disabled=true;$('question').value='';renderChat();$('mode').textContent='Проверяем сведения на выбранную дату…';
@@ -544,7 +588,7 @@ document.addEventListener('click',async event=>{
     const m=chats.get(chatKey())[+a.message];state={...m.view,id:a.choice,tab:'market',section:'fundamentals',board:'',point:'',event:'',week:''};
     await load(true);scrollToPart('fundamentals');return;
  }
- if(a.choice){const m=chats.get(chatKey())?.[+a.message];state.id=a.choice;state.specific='1';state.week='';state.point='';state.event='';await load(true);ask(m?.retry||'Сколько по моему купону выплатили в срок?',a.choice);return;}
+ if(a.choice){const m=chats.get(chatKey())?.[+a.message];if(m)await ask(m.retry||a.choice,a.choice,{id:a.choice,specific:'1',board:'',week:'',point:'',event:''});return;}
  if(a.return){const message=a.message!==undefined?(chats.get(chatKey())||[])[+a.message]:null;if(message?.view){state={...message.view,id:message.id,section:a.return,tab:'market'};await load(true);scrollToPart(a.return);return;}state.tab='market';state.section=a.return;if(a.id&&a.id!==state.id){state.id=a.id;state.point='';state.week='';state.event='';await load(true);}else{save(true);tabs();}scrollToPart(a.return);return;}
  if(a.bond){selectBond(a.bond);return;}if(a.offset!==undefined){offset=+a.offset;searchList();return;}
  if(a.action==='retry'){location.reload();return;}
