@@ -41,10 +41,10 @@ CREATE TABLE IF NOT EXISTS issuer_sector(inn TEXT,day TEXT,sector TEXT,url TEXT,
 CREATE TABLE IF NOT EXISTS bond_yields(secid TEXT,board TEXT,day TEXT,ytm REAL,duration REAL,
  zspread REAL,PRIMARY KEY(secid,board,day));
 CREATE TABLE IF NOT EXISTS bond_session(secid TEXT,board TEXT,day TEXT,time TEXT,observed TEXT,price REAL,
- open REAL,high REAL,low REAL,quantity REAL,volume REAL,trades INTEGER,currency TEXT,
+ open REAL,high REAL,low REAL,quantity REAL,volume REAL,trades INTEGER,currency TEXT,yield_trade REAL,
  PRIMARY KEY(secid,board,day,observed));
 CREATE TABLE IF NOT EXISTS index_session(code TEXT,day TEXT,time TEXT,observed TEXT,value REAL,
- open REAL,high REAL,low REAL,previous REAL,PRIMARY KEY(code,day,observed));
+ open REAL,high REAL,low REAL,previous REAL,turnover_rub REAL,PRIMARY KEY(code,day,observed));
 CREATE TABLE IF NOT EXISTS bond_history_downloads(day TEXT PRIMARY KEY);
 """
 
@@ -215,6 +215,10 @@ def indices(db):
 def current_session(db):
     """Save dated observations separately from official daily closes."""
     day = datetime.now(MSK).date().isoformat()
+    if "turnover_rub" not in {r[1] for r in db.execute("PRAGMA table_info(index_session)")}:
+        db.execute("ALTER TABLE index_session ADD COLUMN turnover_rub REAL")
+    if "yield_trade" not in {r[1] for r in db.execute("PRAGMA table_info(bond_session)")}:
+        db.execute("ALTER TABLE bond_session ADD COLUMN yield_trade REAL")
     def stamp(r, clock):
         observed = (r.get("SYSTIME") or "").replace(" ", "T")
         return (observed[:10] == day and re.fullmatch(r"\d\d:\d\d:\d\d", clock or "")
@@ -230,7 +234,7 @@ def current_session(db):
             if not key[1] or not stamp(r,r.get("TIME")) or not (r.get("NUMTRADES") or 0)>0 or not (r.get("LAST") or 0)>0:
                 continue
             batch.append((*key,day,r["TIME"],now(),r["LAST"],r.get("OPEN"),r.get("HIGH"),r.get("LOW"),
-                          r.get("VOLTODAY"),r.get("VALTODAY"),r["NUMTRADES"],currencies.get(key)))
+                          r.get("VOLTODAY"),r.get("VALTODAY"),r["NUMTRADES"],currencies.get(key),r.get("YIELD")))
         return batch
 
     def indices_now():
@@ -245,23 +249,25 @@ def current_session(db):
                           r.get("HIGH"),r.get("LOW"),r.get("LASTVALUE"))
         for code in INDICES:
             tick=ticks.get(code)
-            if tick and all(v is not None for v in tick[5:8]):
-                batch.append(tick)
-                continue
             try:
                 doc=iss(f"engines/stock/markets/index/securities/{code}/candles",interval=24,**{"from":day,"till":day})
                 candle=next((c for c in records(doc,"candles") if c["begin"][:10]==day and c.get("close")),None)
             except (OSError,KeyError,ValueError):
                 candle=None
-            if candle:
+            turnover=(candle or {}).get("value")
+            if not turnover or turnover<=0:turnover=None
+            if tick and all(v is not None for v in tick[5:8]):
+                matches=candle and (tick[4],*tick[5:8])==tuple(candle.get(k) for k in ("close","open","high","low"))
+                batch.append((*tick,turnover if matches else None))
+            elif candle:
                 seen=now()
-                batch.append((code,day,seen[11:19],seen,candle["close"],candle["open"],candle["high"],candle["low"],None))
+                batch.append((code,day,seen[11:19],seen,candle["close"],candle["open"],candle["high"],candle["low"],None,turnover))
             elif tick:
-                batch.append(tick)
+                batch.append((*tick,None))
         return batch
 
     with ThreadPoolExecutor(2) as pool:
-        jobs = [(pool.submit(bonds),"bond_session",13), (pool.submit(indices_now),"index_session",9)]
+        jobs = [(pool.submit(bonds),"bond_session",14), (pool.submit(indices_now),"index_session",10)]
         for job, table, size in jobs:
             try:
                 rows = job.result()

@@ -190,12 +190,14 @@ function applyIndexTick(r,day){
   const previous=(s?.day===day?s.previous:s?.value)??r.LASTVALUE;
   tapeView.byKey.set(key,{day,time,value,previous});
   if(!s)return;
+  const oldCandle=s.candles?.at(-1);
+  const turnover=oldCandle?.[0]===day&&s.time===time&&oldCandle[4]===value?oldCandle[5]:null;
   Object.assign(s,{day,time,value,previous});
   if(s.points.at(-1)?.[0]===day)s.points.pop();
   s.points.push([day,value]);
   s.candles??=[];
   if(s.candles.at(-1)?.[0]===day)s.candles.pop();
-  s.candles.push([day,r.OPENVALUE,r.HIGH,r.LOW,value,null]);
+  s.candles.push([day,r.OPENVALUE,r.HIGH,r.LOW,value,turnover]);
   const tile=document.querySelector('[data-index="'+CSS.escape(r.SECID)+'"]');
   if(tile){
     tile.querySelector('strong').textContent=fmt(value)+' '+s.unit;
